@@ -559,6 +559,83 @@ def test_synthesize_wav_sentence_silence_alignments() -> None:
     assert sum(alignment.num_samples for alignment in alignments) == num_samples
 
 
+def test_synthesize_wav_comma_and_colon_silence() -> None:
+    """comma_silence and colon_silence insert per-punctuation silence without
+    affecting the default (0.0) behavior."""
+    voice = PiperVoice.load(_TEST_VOICE)
+    text = "Hello, world: this is a test. Next sentence."
+    sample_rate = voice.config.sample_rate
+
+    # Default (0.0) keeps 2 sentences and adds no silence.
+    with io.BytesIO() as wav_io:
+        with wave.open(wav_io, "wb") as wav_output:
+            voice.synthesize_wav(text, wav_output)
+        wav_io.seek(0)
+        with wave.open(wav_io, "rb") as wav_input:
+            assert wav_input.getnframes() == 2 * sample_rate
+
+    # With comma_silence, colon_silence, and sentence_silence configured:
+    # 4 one-second chunks + comma + colon + sentence silence.
+    syn_config = SynthesisConfig(
+        comma_silence=0.15,
+        colon_silence=0.25,
+        sentence_silence=0.40,
+    )
+    with io.BytesIO() as wav_io:
+        with wave.open(wav_io, "wb") as wav_output:
+            voice.synthesize_wav(text, wav_output, syn_config=syn_config)
+        wav_io.seek(0)
+        with wave.open(wav_io, "rb") as wav_input:
+            num_samples = wav_input.getnframes()
+
+    expected = (
+        4 * sample_rate
+        + int(sample_rate * 0.15)
+        + int(sample_rate * 0.25)
+        + int(sample_rate * 0.40)
+    )
+    assert num_samples == expected
+
+
+def test_cli_comma_and_colon_silence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI --comma-silence and --colon-silence produce aligned 16-bit PCM."""
+    from piper_tts.__main__ import main
+
+    output_path = tmp_path / "out.wav"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "piper",
+            "-m",
+            str(_TEST_VOICE),
+            "-f",
+            str(output_path),
+            "--comma-silence",
+            "0.15",
+            "--colon-silence",
+            "0.25",
+            "--sentence-silence",
+            "0.35",
+        ],
+    )
+    monkeypatch.setattr(
+        sys, "stdin", io.StringIO("Hello, world: this is a test. Next sentence.\n")
+    )
+
+    main()
+
+    with wave.open(str(output_path), "rb") as wav_input:
+        sr = wav_input.getframerate()
+        assert wav_input.getsampwidth() == 2
+        assert wav_input.getnchannels() == 1
+        assert wav_input.getnframes() == (
+            4 * sr + int(sr * 0.15) + int(sr * 0.25) + int(sr * 0.35)
+        )
+
+
 def test_ar_tashkeel() -> None:
     """Test Arabic diacritization."""
     voice = PiperVoice.load(_TEST_VOICE)
@@ -929,15 +1006,13 @@ def test_add_alignment_output(name: Optional[str]) -> None:
     onnx = pytest.importorskip("onnx")
     from piper_tts.patch_voice_with_alignment import add_alignment_output
 
-    model = onnx.parser.parse_model(
-        """
+    model = onnx.parser.parse_model("""
         <ir_version: 8, opset_import: ["": 15]>
         agraph (float[N] input) => (float[N] output) {
             w_ceil = Ceil(input)
             output = Identity(w_ceil)
         }
-        """
-    )
+        """)
     assert [o.name for o in model.graph.output] == ["output"]
 
     tensor_name = add_alignment_output(model, name)
@@ -951,14 +1026,12 @@ def test_add_alignment_output_errors() -> None:
     from piper_tts.patch_voice_with_alignment import add_alignment_output
 
     # No Ceil node
-    no_ceil = onnx.parser.parse_model(
-        """
+    no_ceil = onnx.parser.parse_model("""
         <ir_version: 8, opset_import: ["": 15]>
         agraph (float[N] input) => (float[N] output) {
             output = Identity(input)
         }
-        """
-    )
+        """)
     with pytest.raises(ValueError):
         add_alignment_output(no_ceil)
 

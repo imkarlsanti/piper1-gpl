@@ -52,6 +52,20 @@ def main() -> None:
         default=0.0,
         help="Seconds of silence after each sentence",
     )
+    parser.add_argument(
+        "--comma-silence",
+        "--comma_silence",
+        type=float,
+        default=0.0,
+        help="Seconds of silence after mid-sentence commas (default: 0.0)",
+    )
+    parser.add_argument(
+        "--colon-silence",
+        "--colon_silence",
+        type=float,
+        default=0.0,
+        help="Seconds of silence after mid-sentence colons and semicolons (default: 0.0)",
+    )
     #
     parser.add_argument(
         "--data-dir",
@@ -172,6 +186,8 @@ def main() -> None:
                 else voice.config.noise_w_scale
             ),
             "sentence_silence": args.sentence_silence,
+            "comma_silence": args.comma_silence,
+            "colon_silence": args.colon_silence,
         }
 
     def voice_speakers(voice: PiperVoice) -> List[Dict[str, Any]]:
@@ -381,6 +397,8 @@ def main() -> None:
             sentence_silence=float(
                 data.get("sentence_silence", defaults["sentence_silence"])
             ),
+            comma_silence=float(data.get("comma_silence", defaults["comma_silence"])),
+            colon_silence=float(data.get("colon_silence", defaults["colon_silence"])),
         )
 
         _LOGGER.debug("Synthesizing text: '%s' with config=%s", text, syn_config)

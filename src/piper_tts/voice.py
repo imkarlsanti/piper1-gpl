@@ -148,38 +148,82 @@ class AudioChunk:
         return self.audio_int16_array.tobytes()
 
 
+def _clause_split_terminators(syn_config: SynthesisConfig) -> Optional[set[str]]:
+    """Return mid-sentence punctuation terminators that should split into separate chunks."""
+    terminators: set[str] = set()
+    if syn_config.comma_silence > 0:
+        terminators.add(",")
+    if syn_config.colon_silence > 0:
+        terminators.update({":", ";"})
+    return terminators or None
+
+
+def _silence_after_chunk(prev_chunk: AudioChunk, syn_config: SynthesisConfig) -> float:
+    """Choose pause duration following a chunk based on its trailing punctuation."""
+    trailing = ""
+    for phoneme in reversed(prev_chunk.phonemes):
+        if phoneme != " ":
+            trailing = phoneme
+            break
+
+    if trailing == "," and syn_config.comma_silence > 0:
+        return syn_config.comma_silence
+    if trailing in (":", ";") and syn_config.colon_silence > 0:
+        return syn_config.colon_silence
+    return syn_config.sentence_silence
+
+
+def _apply_edge_fade(
+    audio: np.ndarray, sample_rate: int, fade_ms: float = 4.0
+) -> np.ndarray:
+    """Apply a short cosine fade at chunk edges to avoid clicks at clause boundaries."""
+    fade_samples = min(int(sample_rate * (fade_ms / 1000.0)), len(audio) // 4)
+    if fade_samples <= 1:
+        return audio
+
+    out = audio.copy()
+    t = np.linspace(0.0, np.pi, fade_samples, dtype=np.float32)
+    out[:fade_samples] *= 0.5 * (1.0 - np.cos(t))
+    out[-fade_samples:] *= 0.5 * (1.0 + np.cos(t))
+    return out
+
+
 def _with_sentence_silence(
     audio_chunks: Iterable[AudioChunk], syn_config: SynthesisConfig
 ) -> Iterable[AudioChunk]:
-    """Put syn_config.sentence_silence seconds of silence between audio chunks.
+    """Put configured punctuation silence between audio chunks.
 
     The silence is a chunk of its own. When the chunk after it has alignments,
     the silence is aligned to a "_" phoneme so that alignments still add up to
     the audio.
     """
-    for i, audio_chunk in enumerate(audio_chunks):
-        if (i > 0) and (syn_config.sentence_silence > 0):
-            # Whole samples, so that 16-bit audio never gets a half sample (#253)
-            num_samples = int(audio_chunk.sample_rate * syn_config.sentence_silence)
-            yield AudioChunk(
-                sample_rate=audio_chunk.sample_rate,
-                sample_width=audio_chunk.sample_width,
-                sample_channels=audio_chunk.sample_channels,
-                audio_float_array=np.zeros(num_samples, dtype=np.float32),
-                phonemes=[],
-                phoneme_ids=[],
-                phoneme_alignments=(
-                    [
-                        PhonemeAlignment(
-                            phoneme=PAD, phoneme_ids=[], num_samples=num_samples
-                        )
-                    ]
-                    if audio_chunk.phoneme_alignments is not None
-                    else None
-                ),
-            )
+    prev_chunk: Optional[AudioChunk] = None
+    for audio_chunk in audio_chunks:
+        if prev_chunk is not None:
+            silence_seconds = _silence_after_chunk(prev_chunk, syn_config)
+            if silence_seconds > 0:
+                # Whole samples, so that 16-bit audio never gets a half sample (#253)
+                num_samples = int(audio_chunk.sample_rate * silence_seconds)
+                yield AudioChunk(
+                    sample_rate=audio_chunk.sample_rate,
+                    sample_width=audio_chunk.sample_width,
+                    sample_channels=audio_chunk.sample_channels,
+                    audio_float_array=np.zeros(num_samples, dtype=np.float32),
+                    phonemes=[],
+                    phoneme_ids=[],
+                    phoneme_alignments=(
+                        [
+                            PhonemeAlignment(
+                                phoneme=PAD, phoneme_ids=[], num_samples=num_samples
+                            )
+                        ]
+                        if audio_chunk.phoneme_alignments is not None
+                        else None
+                    ),
+                )
 
         yield audio_chunk
+        prev_chunk = audio_chunk
 
 
 @dataclass
@@ -287,7 +331,11 @@ class PiperVoice:
             download_dir=Path(download_dir),
         )
 
-    def phonemize(self, text: str) -> list[list[str]]:
+    def phonemize(
+        self,
+        text: str,
+        split_terminators: Optional[set[str]] = None,
+    ) -> list[list[str]]:
         """
         Text to phonemes grouped by sentence.
 
@@ -418,6 +466,7 @@ class PiperVoice:
                     self.config.espeak_voice,
                     text_part,
                     vowel_clusters=self.config.vowel_clusters,
+                    split_terminators=split_terminators,
                 )
 
                 if prev_raw_phonemes and text_part_phonemes:
@@ -466,7 +515,8 @@ class PiperVoice:
         if syn_config is None:
             syn_config = _DEFAULT_SYNTHESIS_CONFIG
 
-        sentence_phonemes = self.phonemize(text)
+        split_terminators = _clause_split_terminators(syn_config)
+        sentence_phonemes = self.phonemize(text, split_terminators=split_terminators)
         _LOGGER.debug("text=%s, phonemes=%s", text, sentence_phonemes)
 
         for phonemes in sentence_phonemes:
@@ -498,6 +548,8 @@ class PiperVoice:
                 audio = audio * syn_config.volume
 
             audio = np.clip(audio, -1.0, 1.0).astype(np.float32)
+            if split_terminators is not None:
+                audio = _apply_edge_fade(audio, self.config.sample_rate)
 
             phoneme_alignments: Optional[list[PhonemeAlignment]] = None
             if (phoneme_id_samples is not None) and (

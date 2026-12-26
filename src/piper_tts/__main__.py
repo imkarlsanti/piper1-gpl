@@ -99,6 +99,20 @@ def main() -> None:
         help="Seconds of silence after each sentence",
     )
     parser.add_argument(
+        "--comma-silence",
+        "--comma_silence",
+        type=float,
+        default=0.0,
+        help="Seconds of silence after mid-sentence commas (default: 0.0)",
+    )
+    parser.add_argument(
+        "--colon-silence",
+        "--colon_silence",
+        type=float,
+        default=0.0,
+        help="Seconds of silence after mid-sentence colons and semicolons (default: 0.0)",
+    )
+    parser.add_argument(
         "--volume", type=float, default=1.0, help="Volume multiplier (default: 1.0)"
     )
     parser.add_argument(
@@ -193,6 +207,8 @@ def main() -> None:
         normalize_audio=(not args.no_normalize),
         volume=args.volume,
         sentence_silence=args.sentence_silence,
+        comma_silence=args.comma_silence,
+        colon_silence=args.colon_silence,
     )
 
     wav_file: wave.Wave_write

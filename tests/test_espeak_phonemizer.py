@@ -187,3 +187,24 @@ def test_words_stay_apart_after_an_ellipsis() -> None:
     """
     sentences = EspeakPhonemizer().phonemize("en-us", "I was still… Anna came.")
     assert "stˈɪl ˈænə" in "".join(sentences[0])
+
+
+def test_split_terminators_keeps_punctuation_for_prosody() -> None:
+    """When split_terminators is given, matching clauses become separate chunks
+    with their trailing terminator preserved (and no trailing space)."""
+    phonemizer = EspeakPhonemizer()
+    text = "Hello, world: this is a test. Next sentence."
+
+    # Default (None) keeps commas and colons inside one sentence.
+    default_chunks = phonemizer.phonemize("en-us", text)
+    assert len(default_chunks) == 2
+
+    # Splitting on commas and colons yields 4 chunks with terminators intact.
+    clause_chunks = phonemizer.phonemize(
+        "en-us", text, split_terminators={",", ":", ";"}
+    )
+    assert len(clause_chunks) == 4
+    assert clause_chunks[0][-1] == ","
+    assert clause_chunks[1][-1] == ":"
+    assert clause_chunks[2][-1] == "."
+    assert clause_chunks[3][-1] == "."

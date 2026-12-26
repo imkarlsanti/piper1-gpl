@@ -33,8 +33,9 @@ class EspeakPhonemizer:
         voice: str,
         text: str,
         vowel_clusters: Optional[Set[Tuple[str, ...]]] = None,
+        split_terminators: Optional[Set[str]] = None,
     ) -> list[list[str]]:
-        """Text to phonemes grouped by sentence."""
+        """Text to phonemes grouped by sentence (or clause when split_terminators is set)."""
         from . import espeakbridge  # avoid circular import
 
         espeakbridge.set_voice(voice)
@@ -48,10 +49,15 @@ class EspeakPhonemizer:
             # These surround words from languages other than the current voice.
             phonemes_str = re.sub(r"\([^)]+\)", "", phonemes_str)
 
+            split_here = end_of_sentence or (
+                (split_terminators is not None)
+                and (terminator_str in split_terminators)
+            )
+
             # Keep punctuation even though it's not technically a phoneme
             phonemes_str += terminator_str
-            if not end_of_sentence:
-                # Not a sentence boundary: a comma, colon or semicolon, or a dot that
+            if not split_here:
+                # Not a split boundary: a comma, colon or semicolon, or a dot that
                 # espeak-ng read as the end of an abbreviation ("Mr.", "Dr.")
                 phonemes_str += " "
 
@@ -59,7 +65,7 @@ class EspeakPhonemizer:
             # This separates accent characters into separate "phonemes".
             sentence_phonemes.extend(list(unicodedata.normalize("NFD", phonemes_str)))
 
-            if end_of_sentence:
+            if split_here:
                 if vowel_clusters:
                     sentence_phonemes = _merge_known_vowel_clusters(
                         sentence_phonemes, vowel_clusters

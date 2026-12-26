@@ -170,3 +170,19 @@ class SynthesisConfig:
 
     PiperVoice.synthesize yields one chunk per sentence and adds no silence.
     """
+
+    comma_silence: float = 0.0
+    """Seconds of silence after mid-sentence commas (',').
+
+    When greater than 0, espeak-ng clauses ending in ',' are synthesized as
+    separate chunks while keeping the comma terminator for natural prosody.
+    Default 0.0 preserves legacy behavior (clauses stay merged).
+    """
+
+    colon_silence: float = 0.0
+    """Seconds of silence after mid-sentence colons and semicolons (':' and ';').
+
+    When greater than 0, espeak-ng clauses ending in ':' or ';' are synthesized
+    as separate chunks while keeping the terminator for natural prosody.
+    Default 0.0 preserves legacy behavior (clauses stay merged).
+    """
