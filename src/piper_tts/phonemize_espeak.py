@@ -33,11 +33,14 @@ class EspeakPhonemizer:
         voice: str,
         text: str,
         vowel_clusters: Optional[Set[Tuple[str, ...]]] = None,
+        fix_spanish_ipa: bool = True,
     ) -> list[list[str]]:
         """Text to phonemes grouped by sentence."""
         from . import espeakbridge  # avoid circular import
+        from .spanish_prosody import fix_spanish_espeak_phonemes
 
         espeakbridge.set_voice(voice)
+        is_spanish = voice.lower().startswith("es")
 
         all_phonemes: list[list[str]] = []
         sentence_phonemes: list[str] = []
@@ -47,6 +50,9 @@ class EspeakPhonemizer:
             # Filter out (lang) switch (flags).
             # These surround words from languages other than the current voice.
             phonemes_str = re.sub(r"\([^)]+\)", "", phonemes_str)
+
+            if is_spanish and fix_spanish_ipa:
+                phonemes_str = fix_spanish_espeak_phonemes(phonemes_str)
 
             # Keep punctuation even though it's not technically a phoneme
             phonemes_str += terminator_str

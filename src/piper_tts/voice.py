@@ -4,6 +4,7 @@ import contextlib
 import itertools
 import json
 import logging
+import os
 import re
 import sys
 import unicodedata
@@ -23,6 +24,13 @@ from .phonemize_espeak import (
     ESPEAK_LOCK,
     EspeakPhonemizer,
     split_raw_phonemes,
+)
+from .spanish_prosody import (
+    compute_adaptive_pause,
+    load_custom_pronunciations,
+    select_best_expressive_take,
+    split_spanish_segments,
+    trim_and_fade_audio,
 )
 from .tashkeel import TashkeelDiacritizer
 
@@ -276,18 +284,28 @@ class PiperVoice:
                 # Tensor not found or model already patched: use it as-is.
                 _LOGGER.debug("Not patching model for alignments: %s", error)
 
+        sess_options = onnxruntime.SessionOptions()
+        sess_options.graph_optimization_level = (
+            onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
+        )
+        if not use_cuda:
+            cpu_n = os.cpu_count() or 4
+            # Physical-core friendly threading avoids HT contention on small VITS tensors
+            sess_options.intra_op_num_threads = max(1, min(6, cpu_n // 2 if cpu_n >= 8 else cpu_n))
+            sess_options.inter_op_num_threads = 1
+
         return PiperVoice(
             config=PiperConfig.from_dict(config_dict),
             session=onnxruntime.InferenceSession(
                 model_or_path,
-                sess_options=onnxruntime.SessionOptions(),
+                sess_options=sess_options,
                 providers=providers,
             ),
             espeak_data_dir=Path(espeak_data_dir),
             download_dir=Path(download_dir),
         )
 
-    def phonemize(self, text: str) -> list[list[str]]:
+    def phonemize(self, text: str, fix_spanish_ipa: bool = True) -> list[list[str]]:
         """
         Text to phonemes grouped by sentence.
 
@@ -418,6 +436,7 @@ class PiperVoice:
                     self.config.espeak_voice,
                     text_part,
                     vowel_clusters=self.config.vowel_clusters,
+                    fix_spanish_ipa=fix_spanish_ipa,
                 )
 
                 if prev_raw_phonemes and text_part_phonemes:
@@ -450,6 +469,130 @@ class PiperVoice:
 
         return phonemes_to_ids(phonemes, self.config.phoneme_id_map)
 
+    def _synthesize_spanish_smart(
+        self,
+        text: str,
+        syn_config: SynthesisConfig,
+        include_alignments: bool = False,
+    ) -> Iterable[AudioChunk]:
+        """Plug-and-play Mexican Spanish synthesis: continuous sentence arcs + Best-of-N VITS takes."""
+        custom_dict = load_custom_pronunciations(
+            Path(syn_config.custom_dict_path) if syn_config.custom_dict_path else None
+        )
+        segments = split_spanish_segments(
+            text,
+            normalize_spanish=syn_config.normalize_spanish,
+            strip_markdown=syn_config.strip_markdown,
+            custom_dict=custom_dict,
+        )
+        # Balanced, lively pure-VITS defaults (zero artificial DSP pitch/EQ)
+        base_length = (
+            syn_config.length_scale
+            if syn_config.length_scale is not None
+            else (self.config.length_scale * 1.03)
+        )
+        base_noise = (
+            syn_config.noise_scale
+            if syn_config.noise_scale is not None
+            else 0.74
+        )
+        base_noise_w = (
+            syn_config.noise_w_scale
+            if syn_config.noise_w_scale is not None
+            else 0.88
+        )
+
+        pause_map = {
+            "none": 0.0,
+            "sentence": syn_config.sentence_silence,
+            "paragraph": syn_config.paragraph_silence,
+        }
+        n_takes = max(1, int(syn_config.best_of))
+
+        for seg in segments:
+            seg_cfg = SynthesisConfig(
+                speaker_id=syn_config.speaker_id,
+                length_scale=base_length,
+                noise_scale=base_noise,
+                noise_w_scale=base_noise_w,
+                normalize_audio=False,
+                volume=1.0,
+                sentence_silence=0.0,
+                smart_pauses=False,
+                fix_spanish_ipa=syn_config.fix_spanish_ipa,
+                best_of=1,
+            )
+
+            sentence_phonemes = self.phonemize(
+                seg.text, fix_spanish_ipa=syn_config.fix_spanish_ipa
+            )
+            seg_audios: list[np.ndarray] = []
+            seg_phonemes: list[str] = []
+            seg_ids: list[int] = []
+
+            for phonemes in sentence_phonemes:
+                if not phonemes:
+                    continue
+                phoneme_ids = self.phonemes_to_ids(phonemes)
+                # Generate N pure-VITS stochastic takes and pick the most expressive one
+                takes: list[np.ndarray] = []
+                for _ in range(n_takes):
+                    audio_result = self.phoneme_ids_to_audio(
+                        phoneme_ids, seg_cfg, include_alignments=False
+                    )
+                    cand = (
+                        audio_result[0]
+                        if isinstance(audio_result, tuple)
+                        else audio_result
+                    )
+                    cand = np.asarray(cand, dtype=np.float32).squeeze()
+                    if cand.ndim > 0 and len(cand) > 0:
+                        takes.append(cand)
+                if not takes:
+                    continue
+                audio = select_best_expressive_take(takes, self.config.sample_rate)
+                seg_audios.append(audio)
+                seg_phonemes.extend(phonemes)
+                seg_ids.extend(phoneme_ids)
+
+            if not seg_audios:
+                continue
+
+            audio = np.concatenate(seg_audios) if len(seg_audios) > 1 else seg_audios[0]
+            audio = trim_and_fade_audio(audio, self.config.sample_rate)
+
+            # Pure clean RMS loudness consistency (no EQ, no pitch-shift, no distortion)
+            if syn_config.normalize_audio:
+                rms = float(np.sqrt(np.mean(audio**2)))
+                peak = float(np.max(np.abs(audio)))
+                if rms > 1e-6 and peak > 1e-6:
+                    gain = min(0.16 / rms, 0.94 / peak)
+                    audio = audio * gain
+
+            if syn_config.volume != 1.0:
+                audio = audio * syn_config.volume
+
+            audio = np.clip(audio, -1.0, 1.0).astype(np.float32)
+
+            base_pause = max(0.0, float(pause_map.get(seg.pause_after, 0.0)))
+            pause_s = compute_adaptive_pause(
+                base_pause, seg.text, enabled=syn_config.adaptive_pauses
+            )
+            if pause_s > 0.0:
+                sil = np.zeros(int(self.config.sample_rate * pause_s), dtype=np.float32)
+                audio = np.concatenate([audio, sil])
+
+            yield AudioChunk(
+                sample_rate=self.config.sample_rate,
+                sample_width=2,
+                sample_channels=1,
+                audio_float_array=audio,
+                phonemes=seg_phonemes,
+                phoneme_ids=seg_ids,
+                phoneme_id_samples=None,
+                phoneme_alignments=None,
+            )
+
     def synthesize(
         self,
         text: str,
@@ -457,7 +600,7 @@ class PiperVoice:
         include_alignments: bool = False,
     ) -> Iterable[AudioChunk]:
         """
-        Synthesize one audio chunk per sentence from from text.
+        Synthesize one audio chunk per sentence (or prosodic clause in Spanish smart_pauses mode).
 
         :param text: Text to synthesize.
         :param syn_config: Synthesis configuration.
@@ -466,7 +609,21 @@ class PiperVoice:
         if syn_config is None:
             syn_config = _DEFAULT_SYNTHESIS_CONFIG
 
-        sentence_phonemes = self.phonemize(text)
+        if (
+            syn_config.smart_pauses
+            and not include_alignments
+            and self.config.phoneme_type == PhonemeType.ESPEAK
+            and self.config.espeak_voice.lower().startswith("es")
+            and "[[" not in text
+        ):
+            yield from self._synthesize_spanish_smart(
+                text, syn_config, include_alignments=include_alignments
+            )
+            return
+
+        sentence_phonemes = self.phonemize(
+            text, fix_spanish_ipa=syn_config.fix_spanish_ipa
+        )
         _LOGGER.debug("text=%s, phonemes=%s", text, sentence_phonemes)
 
         for phonemes in sentence_phonemes:
@@ -611,12 +768,19 @@ class PiperVoice:
             wav_file.setnchannels(1)
 
         alignments: list[PhonemeAlignment] = []
-        for audio_chunk in _with_sentence_silence(
-            self.synthesize(
-                text, syn_config=syn_config, include_alignments=include_alignments
-            ),
-            syn_config,
-        ):
+        use_smart = (
+            syn_config.smart_pauses
+            and not include_alignments
+            and self.config.phoneme_type == PhonemeType.ESPEAK
+            and self.config.espeak_voice.lower().startswith("es")
+            and "[[" not in text
+        )
+        chunks = self.synthesize(
+            text, syn_config=syn_config, include_alignments=include_alignments
+        )
+        if not use_smart:
+            chunks = _with_sentence_silence(chunks, syn_config)
+        for audio_chunk in chunks:
             wav_file.writeframes(audio_chunk.audio_int16_bytes)
 
             if include_alignments and audio_chunk.phoneme_alignments:
