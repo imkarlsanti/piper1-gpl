@@ -187,3 +187,56 @@ def test_words_stay_apart_after_an_ellipsis() -> None:
     """
     sentences = EspeakPhonemizer().phonemize("en-us", "I was still… Anna came.")
     assert "stˈɪl ˈænə" in "".join(sentences[0])
+
+
+def test_legacy_spanish_ipa_normalization() -> None:
+    """Legacy 1.0.0 Spanish voices did not train on espeak-ng's hiatus ``ʲ``."""
+    phonemizer = EspeakPhonemizer()
+
+    # Default behavior keeps raw espeak-ng phonemes untouched.
+    raw = "".join(phonemizer.phonemize("es-419", "mecanografía, frío, pingüino.")[0])
+    assert "ˈiʲa" in raw
+    assert "ˈiʲo" in raw
+    assert "ɡuˈi" in raw
+
+    # With normalize_legacy_spanish=True, hiatus ʲ is stripped and güi/güe uses a w glide.
+    fixed = "".join(
+        phonemizer.phonemize(
+            "es-419",
+            "mecanografía, tipografías, frío, pingüino, cigüeña, guía, guerra.",
+            normalize_legacy_spanish=True,
+        )[0]
+    )
+    assert "ʲ" not in fixed
+    assert "ˈia" in fixed
+    assert "ˈio" in fixed
+    assert "ɡwˈi" in fixed
+    assert "ɣwˈe" in fixed
+    # Unrelated words without diaeresis remain intact.
+    assert "ɡˈia" in fixed
+    assert "ɡˈɛra" in fixed or "ɡˈera" in fixed
+
+
+def test_voice_auto_enables_legacy_spanish_ipa_only_when_needed() -> None:
+    """PiperVoice enables the Spanish hiatus fix for 1.0.0 voices, not 1.5+ voices."""
+    from piper_tts import PiperVoice
+
+    test_voice_path = Path(__file__).parent / "test_voice.onnx"
+
+    legacy_voice = PiperVoice.load(test_voice_path)
+    legacy_voice.config.espeak_voice = "es-419"
+    legacy_voice.config.piper_version = "1.0.0"
+    legacy_voice.config.phoneme_counts = None
+    assert "ʲ" not in "".join(legacy_voice.phonemize("mecanografía y frío.")[0])
+
+    modern_voice = PiperVoice.load(test_voice_path)
+    modern_voice.config.espeak_voice = "es-419"
+    modern_voice.config.piper_version = "1.5.0"
+    modern_voice.config.phoneme_counts = {"ʲ": 297, "i": 2324, "a": 5000}
+    assert "ʲ" in "".join(modern_voice.phonemize("mecanografía y frío.")[0])
+
+    zero_count_voice = PiperVoice.load(test_voice_path)
+    zero_count_voice.config.espeak_voice = "es"
+    zero_count_voice.config.piper_version = "1.5.0"
+    zero_count_voice.config.phoneme_counts = {"i": 2324, "a": 5000}
+    assert "ʲ" not in "".join(zero_count_voice.phonemize("mecanografía y frío.")[0])

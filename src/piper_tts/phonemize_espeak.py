@@ -10,6 +10,26 @@ from typing import List, Optional, Set, Tuple, Union
 _DIR = Path(__file__).parent
 ESPEAK_DATA_DIR = _DIR / "espeak-ng-data"
 
+_LEGACY_SPANISH_HIATUS_RE = re.compile(r"([ˈˌ]?i)ʲ([aeou])")
+_LEGACY_SPANISH_DIAERESIS_RE = re.compile(r"([ɡɣ])u([ˈˌ]?[ieɛ])")
+
+
+def normalize_legacy_spanish_phonemes(phonemes_str: str) -> str:
+    """Normalize espeak-ng Spanish IPA features absent from legacy 1.0.0 voices.
+
+    Newer espeak-ng builds emit a palatalized hiatus glide ``ʲ`` (U+02B2) in
+    Spanish ``ía``/``ío``/``íe`` sequences (e.g. ``mecanografía`` -> ``...ˈiʲa``,
+    ``frío`` -> ``fɾˈiʲo``) and a full-vowel hiatus in ``güi``/``güe``
+    (``pingüino`` -> ``pˌiŋɡuˈino``). Newer Piper 1.5+ Spanish voices were
+    trained with ``ʲ`` (``phoneme_counts["ʲ"] > 0``), whereas legacy 1.0.0
+    voices such as ``es_MX-claude-high`` and ``es_AR-daniela-high`` never saw
+    it in training and pronounce it as an intrusive consonant.
+    """
+    phonemes_str = _LEGACY_SPANISH_HIATUS_RE.sub(r"\1\2", phonemes_str)
+    phonemes_str = _LEGACY_SPANISH_DIAERESIS_RE.sub(r"\1w\2", phonemes_str)
+    return phonemes_str
+
+
 ESPEAK_LOCK = threading.Lock()
 """Held around every call into espeakbridge.
 
@@ -33,6 +53,7 @@ class EspeakPhonemizer:
         voice: str,
         text: str,
         vowel_clusters: Optional[Set[Tuple[str, ...]]] = None,
+        normalize_legacy_spanish: bool = False,
     ) -> list[list[str]]:
         """Text to phonemes grouped by sentence."""
         from . import espeakbridge  # avoid circular import
@@ -47,6 +68,9 @@ class EspeakPhonemizer:
             # Filter out (lang) switch (flags).
             # These surround words from languages other than the current voice.
             phonemes_str = re.sub(r"\([^)]+\)", "", phonemes_str)
+
+            if normalize_legacy_spanish and voice.lower().startswith("es"):
+                phonemes_str = normalize_legacy_spanish_phonemes(phonemes_str)
 
             # Keep punctuation even though it's not technically a phoneme
             phonemes_str += terminator_str

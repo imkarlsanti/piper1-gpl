@@ -287,6 +287,17 @@ class PiperVoice:
             download_dir=Path(download_dir),
         )
 
+    def _needs_legacy_spanish_ipa_fix(self) -> bool:
+        """Return True for Spanish espeak voices trained without the hiatus ``ʲ``."""
+        if not self.config.espeak_voice.lower().startswith("es"):
+            return False
+
+        counts = self.config.phoneme_counts
+        if counts is not None:
+            return counts.get("ʲ", 0) == 0
+
+        return (self.config.piper_version or "").startswith("1.0")
+
     def phonemize(self, text: str) -> list[list[str]]:
         """
         Text to phonemes grouped by sentence.
@@ -418,6 +429,7 @@ class PiperVoice:
                     self.config.espeak_voice,
                     text_part,
                     vowel_clusters=self.config.vowel_clusters,
+                    normalize_legacy_spanish=self._needs_legacy_spanish_ipa_fix(),
                 )
 
                 if prev_raw_phonemes and text_part_phonemes:
