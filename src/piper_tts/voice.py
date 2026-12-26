@@ -194,8 +194,8 @@ def _with_sentence_silence(
 class PiperVoice:
     """A voice for Piper."""
 
-    session: onnxruntime.InferenceSession
-    """ONNX session."""
+    session: Optional[onnxruntime.InferenceSession]
+    """ONNX session (may be loaded lazily when preload_split=True)."""
 
     config: PiperConfig
     """Piper voice configuration."""
@@ -215,12 +215,23 @@ class PiperVoice:
     model_path: Optional[Path] = None
     num_threads: int = 6
     allow_spinning: bool = False
+    _lazy_session_loader: Optional[Any] = None
 
     def __post_init__(self) -> None:
-        self._run_options = _cuda_run_options(self.session)
+        self._run_options = (
+            _cuda_run_options(self.session) if self.session is not None else None
+        )
         self._split_runner: Optional[Any] = None
         self._split_init_failed: bool = False
         self._phoneme_tables: Optional[Tuple[dict[int, str], dict[int, str]]] = None
+
+    def _ensure_monolith_session(self) -> onnxruntime.InferenceSession:
+        if self.session is None:
+            if self._lazy_session_loader is None:
+                raise RuntimeError("Monolith ONNX session is not initialized")
+            self.session = self._lazy_session_loader()
+            self._run_options = _cuda_run_options(self.session)
+        return self.session
 
     def _get_split_runner(self) -> Optional[Any]:
         """Lazily initialize the 3-stage ONNX split runner (falls back cleanly if onnx is absent)."""
@@ -332,22 +343,37 @@ class PiperVoice:
                     "session.intra_op.allow_spinning", "0"
                 )
 
-        voice = PiperVoice(
-            config=PiperConfig.from_dict(config_dict),
-            session=onnxruntime.InferenceSession(
+        def _load_monolith() -> onnxruntime.InferenceSession:
+            return onnxruntime.InferenceSession(
                 model_or_path,
                 sess_options=sess_options,
                 providers=providers,
-            ),
+            )
+
+        if preload_split and not use_cuda and not include_alignments:
+            voice = PiperVoice(
+                config=PiperConfig.from_dict(config_dict),
+                session=None,
+                espeak_data_dir=Path(espeak_data_dir),
+                download_dir=Path(download_dir),
+                model_path=Path(model_path),
+                num_threads=num_threads,
+                allow_spinning=allow_spinning,
+                _lazy_session_loader=_load_monolith,
+            )
+            if voice._get_split_runner() is None:
+                voice._ensure_monolith_session()
+            return voice
+
+        return PiperVoice(
+            config=PiperConfig.from_dict(config_dict),
+            session=_load_monolith(),
             espeak_data_dir=Path(espeak_data_dir),
             download_dir=Path(download_dir),
             model_path=Path(model_path),
             num_threads=num_threads,
             allow_spinning=allow_spinning,
         )
-        if preload_split and not use_cuda:
-            voice._get_split_runner()
-        return voice
 
     def phonemize(self, text: str, fix_spanish_ipa: bool = True) -> list[list[str]]:
         """
@@ -964,11 +990,12 @@ class PiperVoice:
             sid = np.array([speaker_id], dtype=np.int64)
             args["sid"] = sid
 
-        # Synthesize through onnx
+        # Synthesize through onnx (lazily loading monolith if voice was opened in split-only mode)
+        sess = self._ensure_monolith_session()
         if self._run_options is None:
-            result = self.session.run(None, args)
+            result = sess.run(None, args)
         else:
-            result = self.session.run(None, args, self._run_options)
+            result = sess.run(None, args, self._run_options)
         audio = result[0].squeeze()
         if not include_alignments:
             return audio
