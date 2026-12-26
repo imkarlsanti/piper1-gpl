@@ -77,8 +77,19 @@ def main() -> None:
     parser.add_argument(
         "--best-of",
         type=int,
-        default=3,
-        help="Tomas neuronales VITS por oración (default: 3; 1 = ultra rápido)",
+        default=1,
+        help="Tomas neuronales VITS por oración (default: 1 = rápido con reglas de duración)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Semilla fija para salida 100% reproducible",
+    )
+    parser.add_argument(
+        "--no-duration-rules",
+        action="store_true",
+        help="Desactivar cirugía ONNX y reglas de duración",
     )
     parser.add_argument("-m", "--model", type=Path, default=DEFAULT_MODEL)
     parser.add_argument("--raw", action="store_true", help="Modo Piper original")
@@ -94,7 +105,10 @@ def main() -> None:
     model_path = _ensure_model(args.model)
 
     t0 = time.perf_counter()
-    voice = PiperVoice.load(str(model_path))
+    voice = PiperVoice.load(
+        str(model_path),
+        preload_split=(not args.raw and not args.no_duration_rules),
+    )
     t_load = time.perf_counter() - t0
 
     cfg = (
@@ -107,10 +121,15 @@ def main() -> None:
             smart_pauses=False,
             fix_spanish_ipa=False,
             best_of=1,
+            use_duration_rules=False,
             normalize_spanish=False,
         )
         if args.raw
-        else SynthesisConfig(best_of=args.best_of)
+        else SynthesisConfig(
+            best_of=args.best_of,
+            use_duration_rules=not args.no_duration_rules,
+            seed=args.seed,
+        )
     )
 
     t1 = time.perf_counter()

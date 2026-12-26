@@ -211,8 +211,38 @@ class PiperVoice:
     tashkeel_diacritizier: Optional[TashkeelDiacritizer] = None
     taskeen_threshold: Optional[float] = 0.8
 
+    # Optional 3-stage ONNX split runner for native duration rules & anchored noise
+    model_path: Optional[Path] = None
+    num_threads: int = 6
+    allow_spinning: bool = False
+
     def __post_init__(self) -> None:
         self._run_options = _cuda_run_options(self.session)
+        self._split_runner: Optional[Any] = None
+        self._split_init_failed: bool = False
+        self._phoneme_tables: Optional[Tuple[dict[int, str], dict[int, str]]] = None
+
+    def _get_split_runner(self) -> Optional[Any]:
+        """Lazily initialize the 3-stage ONNX split runner (falls back cleanly if onnx is absent)."""
+        if self._split_runner is not None:
+            return self._split_runner
+        if self._split_init_failed or self.model_path is None:
+            return None
+        try:
+            from .duration_rules import build_phoneme_tables
+            from .onnx_split import SplitPiperRunner
+
+            self._phoneme_tables = build_phoneme_tables(self.config.phoneme_id_map)
+            self._split_runner = SplitPiperRunner(
+                self.model_path,
+                num_threads=self.num_threads,
+                allow_spinning=self.allow_spinning,
+            )
+            return self._split_runner
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            _LOGGER.debug("3-stage ONNX split unavailable, using monolith fallback: %s", exc)
+            self._split_init_failed = True
+            return None
 
     @staticmethod
     def load(
@@ -222,6 +252,8 @@ class PiperVoice:
         espeak_data_dir: Union[str, Path] = ESPEAK_DATA_DIR,
         download_dir: Optional[Union[str, Path]] = None,
         include_alignments: bool = False,
+        allow_spinning: bool = False,
+        preload_split: bool = False,
     ) -> "PiperVoice":
         """
         Load an ONNX model and config.
@@ -288,13 +320,19 @@ class PiperVoice:
         sess_options.graph_optimization_level = (
             onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
         )
+        num_threads = 6
         if not use_cuda:
             cpu_n = os.cpu_count() or 4
             # Physical-core friendly threading avoids HT contention on small VITS tensors
-            sess_options.intra_op_num_threads = max(1, min(6, cpu_n // 2 if cpu_n >= 8 else cpu_n))
+            num_threads = max(1, min(6, cpu_n // 2 if cpu_n >= 8 else cpu_n))
+            sess_options.intra_op_num_threads = num_threads
             sess_options.inter_op_num_threads = 1
+            if not allow_spinning:
+                sess_options.add_session_config_entry(
+                    "session.intra_op.allow_spinning", "0"
+                )
 
-        return PiperVoice(
+        voice = PiperVoice(
             config=PiperConfig.from_dict(config_dict),
             session=onnxruntime.InferenceSession(
                 model_or_path,
@@ -303,7 +341,13 @@ class PiperVoice:
             ),
             espeak_data_dir=Path(espeak_data_dir),
             download_dir=Path(download_dir),
+            model_path=Path(model_path),
+            num_threads=num_threads,
+            allow_spinning=allow_spinning,
         )
+        if preload_split and not use_cuda:
+            voice._get_split_runner()
+        return voice
 
     def phonemize(self, text: str, fix_spanish_ipa: bool = True) -> list[list[str]]:
         """
@@ -502,14 +546,44 @@ class PiperVoice:
             else 0.88
         )
 
+        sent_pause = (
+            syn_config.sentence_silence
+            if syn_config.sentence_silence > 0.0
+            else syn_config.spanish_sentence_silence
+        )
         pause_map = {
             "none": 0.0,
-            "sentence": syn_config.sentence_silence,
+            "sentence": sent_pause,
             "paragraph": syn_config.paragraph_silence,
         }
         n_takes = max(1, int(syn_config.best_of))
+        split_runner = (
+            self._get_split_runner() if syn_config.use_duration_rules else None
+        )
+        if split_runner is not None:
+            from .duration_rules import (
+                DurationRuleConfig,
+                anchored_noise,
+                apply_digital_silence_spills,
+                apply_duration_rules,
+            )
+            from .onnx_split import expand_prior_numpy
 
-        for seg in segments:
+            rule_cfg = DurationRuleConfig(True, True, True, True)
+            assert self._phoneme_tables is not None
+            id_to_sym, id_to_cls = self._phoneme_tables
+            rng_master = (
+                np.random.default_rng(syn_config.seed)
+                if syn_config.seed is not None
+                else np.random.default_rng()
+            )
+            speaker_id = syn_config.speaker_id
+            if self.config.num_speakers <= 1:
+                speaker_id = None
+            elif speaker_id is None:
+                speaker_id = self.config.default_speaker_id
+
+        for seg_idx, seg in enumerate(segments):
             seg_cfg = SynthesisConfig(
                 speaker_id=syn_config.speaker_id,
                 length_scale=base_length,
@@ -529,28 +603,68 @@ class PiperVoice:
             seg_audios: list[np.ndarray] = []
             seg_phonemes: list[str] = []
             seg_ids: list[int] = []
+            exp_wc = len(seg.text.split()) if len(sentence_phonemes) == 1 else None
 
             for phonemes in sentence_phonemes:
                 if not phonemes:
                     continue
                 phoneme_ids = self.phonemes_to_ids(phonemes)
-                # Generate N pure-VITS stochastic takes and pick the most expressive one
                 takes: list[np.ndarray] = []
-                for _ in range(n_takes):
-                    audio_result = self.phoneme_ids_to_audio(
-                        phoneme_ids, seg_cfg, include_alignments=False
-                    )
-                    cand = (
-                        audio_result[0]
-                        if isinstance(audio_result, tuple)
-                        else audio_result
-                    )
-                    cand = np.asarray(cand, dtype=np.float32).squeeze()
-                    if cand.ndim > 0 and len(cand) > 0:
-                        takes.append(cand)
+
+                if split_runner is not None:
+                    for _ in range(n_takes):
+                        dp_seed = int(rng_master.integers(0, 2**31 - 1))
+                        pr_seed = int(rng_master.integers(0, 2**31 - 1))
+                        mp, lp, w = split_runner.run_enc_dp(
+                            phoneme_ids,
+                            scales=(base_noise, base_length, base_noise_w),
+                            rng=np.random.default_rng(dp_seed),
+                            sid=speaker_id,
+                        )
+                        res = apply_duration_rules(
+                            phoneme_ids,
+                            w,
+                            id_to_sym,
+                            id_to_cls,
+                            rule_cfg,
+                            length_scale=base_length,
+                            emphasized_word_indices=set(seg.emphasized_words),
+                            expected_word_count=exp_wc,
+                        )
+                        eps = anchored_noise(res.d0, res.d, res.margin, seed=pr_seed)
+                        zp, ym, _ = expand_prior_numpy(
+                            mp, lp, res.d, noise_scale=base_noise, eps=eps
+                        )
+                        z = split_runner.run_flow(zp, ym, sid=speaker_id)
+                        cand = split_runner.run_dec(z, sid=speaker_id).reshape(-1)
+                        cand = apply_digital_silence_spills(
+                            cand, res.d, res.digital_silence_spills
+                        )
+                        cand = np.asarray(cand, dtype=np.float32)
+                        if cand.ndim > 0 and len(cand) > 0:
+                            takes.append(cand)
+                else:
+                    # Monolith fallback if onnx package isn't installed or disabled
+                    for _ in range(n_takes):
+                        audio_result = self.phoneme_ids_to_audio(
+                            phoneme_ids, seg_cfg, include_alignments=False
+                        )
+                        cand = (
+                            audio_result[0]
+                            if isinstance(audio_result, tuple)
+                            else audio_result
+                        )
+                        cand = np.asarray(cand, dtype=np.float32).squeeze()
+                        if cand.ndim > 0 and len(cand) > 0:
+                            takes.append(cand)
+
                 if not takes:
                     continue
-                audio = select_best_expressive_take(takes, self.config.sample_rate)
+                audio = (
+                    takes[0]
+                    if len(takes) == 1
+                    else select_best_expressive_take(takes, self.config.sample_rate)
+                )
                 seg_audios.append(audio)
                 seg_phonemes.extend(phonemes)
                 seg_ids.extend(phoneme_ids)

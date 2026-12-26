@@ -165,8 +165,11 @@ class SynthesisConfig:
     volume: float = 1.0
     """Multiplier for audio samples (< 1 is quieter, > 1 is louder)."""
 
-    sentence_silence: float = 0.34
+    sentence_silence: float = 0.0
     """Seconds of silence between sentences ('.', '!', '?')."""
+
+    spanish_sentence_silence: float = 0.34
+    """Default inter-sentence pause for Spanish smart_pauses mode when sentence_silence == 0."""
 
     paragraph_silence: float = 0.50
     """Seconds of silence between paragraphs / bullet items."""
@@ -177,8 +180,14 @@ class SynthesisConfig:
     fix_spanish_ipa: bool = True
     """Apply Spanish espeak-ng IPA fixes (hiatus 'ía'/'ío', 'güi'/'güe', de-stressed fillers)."""
 
-    best_of: int = 3
-    """Number of pure VITS neural takes per sentence to score & pick the most expressive one."""
+    best_of: int = 1
+    """Number of pure VITS neural takes per sentence to score & pick (1 = fast default with duration rules)."""
+
+    use_duration_rules: bool = True
+    """Use 3-stage ONNX split with buzz-free duration rules (pause rescue, phantom stall clip, lengthening, emphasis)."""
+
+    seed: Optional[int] = None
+    """Optional RNG seed for deterministic, reproducible synthesis (requires 3-stage split)."""
 
     adaptive_pauses: bool = True
     """Scale inter-sentence pause subtly (+/-15%) according to sentence length."""

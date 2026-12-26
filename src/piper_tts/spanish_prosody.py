@@ -19,6 +19,7 @@ class SpeechSegment:
 
     text: str
     pause_after: str  # "none" | "sentence" | "paragraph"
+    emphasized_words: frozenset[int] = frozenset()
 
 
 _MONTHS_ES = {
@@ -145,7 +146,11 @@ def load_custom_pronunciations(path: Optional[Path] = None) -> Dict[str, str]:
         return {}
 
 
-def strip_markdown_for_tts(text: str) -> str:
+_EMPH_OPEN = "\ue000"
+_EMPH_CLOSE = "\ue001"
+
+
+def strip_markdown_for_tts(text: str, preserve_bold_markers: bool = False) -> str:
     """Clean Markdown syntax so text reads naturally without spelling symbols."""
     t = text
     t = re.sub(r"```[\s\S]*?```", " (bloque de código). ", t)
@@ -153,7 +158,10 @@ def strip_markdown_for_tts(text: str) -> str:
     t = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", t)
     t = re.sub(r"https?://\S+", "un enlace web", t)
     t = re.sub(r"(?m)^\s{0,3}#{1,6}\s+(.+?)\s*$", r"\1.", t)
-    t = re.sub(r"(\*\*|__)(.*?)\1", r"\2", t)
+    if preserve_bold_markers:
+        t = re.sub(r"(\*\*|__)(.*?)\1", lambda m: f"{_EMPH_OPEN}{m.group(2)}{_EMPH_CLOSE}", t)
+    else:
+        t = re.sub(r"(\*\*|__)(.*?)\1", r"\2", t)
     t = re.sub(r"(?<!\w)(\*|_)(?!\s)(.*?)(?<!\s)\1(?!\w)", r"\2", t)
     t = re.sub(r"~~(.*?)~~", r"\1", t)
     t = re.sub(r"(?m)^\s*>\s*", "", t)
@@ -165,6 +173,28 @@ def strip_markdown_for_tts(text: str) -> str:
         t,
     )
     return t
+
+
+def _extract_marked_emphasis(chunk: str) -> tuple[str, frozenset[int]]:
+    """Strip internal emphasis sentinels and return (clean_chunk, emphasized_word_indices)."""
+    if _EMPH_OPEN not in chunk:
+        return chunk.replace(_EMPH_CLOSE, ""), frozenset()
+    emph: set[int] = set()
+    out_words: list[str] = []
+    inside = False
+    for raw_tok in chunk.split():
+        starts = _EMPH_OPEN in raw_tok
+        ends = _EMPH_CLOSE in raw_tok
+        if starts:
+            inside = True
+        clean = raw_tok.replace(_EMPH_OPEN, "").replace(_EMPH_CLOSE, "")
+        if clean:
+            if inside or starts or ends:
+                emph.add(len(out_words))
+            out_words.append(clean)
+        if ends:
+            inside = False
+    return " ".join(out_words), frozenset(emph)
 
 
 def _replace_date(m: re.Match[str]) -> str:
@@ -211,11 +241,12 @@ def normalize_spanish_real_text(
     text: str,
     strip_markdown: bool = True,
     custom_dict: Optional[Dict[str, str]] = None,
+    preserve_bold_markers: bool = False,
 ) -> str:
     """Normalize dates, times, currencies, percentages, units, emojis, symbols, and MX loanwords."""
     t = text
     if strip_markdown:
-        t = strip_markdown_for_tts(t)
+        t = strip_markdown_for_tts(t, preserve_bold_markers=preserve_bold_markers)
 
     # Strip emojis & decorative symbols so espeak-ng never reads emoji names aloud
     t = _EMOJI_RE.sub(" ", t)
@@ -361,7 +392,10 @@ def split_spanish_segments(
     t = text.replace("\r\n", "\n").replace("\r", "\n")
     if normalize_spanish:
         t = normalize_spanish_real_text(
-            t, strip_markdown=strip_markdown, custom_dict=custom_dict
+            t,
+            strip_markdown=strip_markdown,
+            custom_dict=custom_dict,
+            preserve_bold_markers=True,
         )
 
     t = _ABBREV_PROTECT_RE.sub(lambda m: m.group(1) + "\u2060", t)
@@ -410,7 +444,9 @@ def split_spanish_segments(
                     pause = "none" if is_last_para else "paragraph"
                 else:
                     pause = "sentence"
-                segments.append(SpeechSegment(chunk, pause))
+                clean_chunk, emph_words = _extract_marked_emphasis(chunk)
+                if clean_chunk:
+                    segments.append(SpeechSegment(clean_chunk, pause, emph_words))
 
     return segments
 
