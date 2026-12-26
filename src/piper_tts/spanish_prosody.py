@@ -93,6 +93,26 @@ _UNITS_AFTER_NUM: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(\d)\s*([x×])(?=\s|$|[.,;:])", re.IGNORECASE), r"\1 por"),
 ]
 
+# Wide Unicode emoji & decorative symbol strip (inspired by Supertonic UnicodeProcessor)
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001f600-\U0001f64f"
+    "\U0001f300-\U0001f5ff"
+    "\U0001f680-\U0001f6ff"
+    "\U0001f700-\U0001f77f"
+    "\U0001f780-\U0001f7ff"
+    "\U0001f800-\U0001f8ff"
+    "\U0001f900-\U0001f9ff"
+    "\U0001fa00-\U0001fa6f"
+    "\U0001fa70-\U0001faff"
+    "\u2600-\u26ff"
+    "\u2700-\u27bf"
+    "\U0001f1e6-\U0001f1ff"
+    "]+",
+    flags=re.UNICODE,
+)
+_DECORATIVE_SYMBOLS_RE = re.compile(r"[♥☆♡©®™✓✔✗✘★☆→←↑↓⇒⇐\\|]+")
+
 # Unstressed Spanish function words that espeak-ng over-stresses mid-clause.
 # Only de-stressed when followed by a space + another word (never at clause end).
 _DESTRESS_MIDCLAUSE_RE = re.compile(
@@ -192,10 +212,18 @@ def normalize_spanish_real_text(
     strip_markdown: bool = True,
     custom_dict: Optional[Dict[str, str]] = None,
 ) -> str:
-    """Normalize dates, times, currencies, percentages, units, abbreviations, and MX loanwords."""
+    """Normalize dates, times, currencies, percentages, units, emojis, symbols, and MX loanwords."""
     t = text
     if strip_markdown:
         t = strip_markdown_for_tts(t)
+
+    # Strip emojis & decorative symbols so espeak-ng never reads emoji names aloud
+    t = _EMOJI_RE.sub(" ", t)
+    t = _DECORATIVE_SYMBOLS_RE.sub(" ", t)
+    # Natural Spanish symbol readings
+    t = re.sub(r"(?<!\s)@(?!\s)", " arroba ", t)
+    t = re.sub(r"\s*&\s*", " y ", t)
+    t = t.replace("_", " ")
 
     t = re.sub(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b", _replace_date, t)
     t = re.sub(r"\b(\d{1,2}):(\d{2})\b(?!:\d)", _replace_time, t)
@@ -278,7 +306,44 @@ def _prepare_sentence_for_vits(sentence: str) -> str:
     s = re.sub(r":\s*,", ":", s)
     s = re.sub(r"^[,;:\s]+", "", s)
     s = re.sub(r"\s+", " ", s).strip()
+    # Always guarantee terminal punctuation so VITS closes prosody cleanly (Supertonic pattern)
+    if s and not re.search(r"[.!?;:,]$", s):
+        s += "."
     return s
+
+
+def _chunk_long_sentence(sentence: str, max_len: int = 280) -> List[str]:
+    """Split overlong unpunctuated sentences into balanced VITS-friendly chunks (<= max_len)."""
+    if len(sentence) <= max_len:
+        return [sentence]
+    # Prefer splitting on commas/colons/semicolons first
+    parts = re.split(r"(?<=[,:;])\s+", sentence)
+    chunks: List[str] = []
+    buf = ""
+    for part in parts:
+        cand = f"{buf} {part}".strip() if buf else part
+        if len(cand) <= max_len:
+            buf = cand
+        else:
+            if buf:
+                chunks.append(buf)
+                buf = part
+            else:
+                # Fallback: split by words if a single comma-less stretch exceeds max_len
+                words = part.split()
+                cur = ""
+                for w in words:
+                    wc = f"{cur} {w}".strip() if cur else w
+                    if len(wc) <= max_len:
+                        cur = wc
+                    else:
+                        if cur:
+                            chunks.append(cur + ",")
+                        cur = w
+                buf = cur
+    if buf:
+        chunks.append(buf)
+    return chunks
 
 
 def split_spanish_segments(
@@ -286,11 +351,12 @@ def split_spanish_segments(
     normalize_spanish: bool = True,
     strip_markdown: bool = True,
     custom_dict: Optional[Dict[str, str]] = None,
+    max_chunk_len: int = 280,
 ) -> List[SpeechSegment]:
-    """Normalize Mexican Spanish text and split cleanly into full sentences & paragraphs.
+    """Normalize Mexican Spanish text and split cleanly into balanced sentences & paragraphs.
 
-    Mid-sentence commas, colons, and parentheticals stay INSIDE each sentence so VITS
-    synthesizes a continuous melodic arc natively without artificial chopping.
+    Mid-sentence commas, colons, and parentheticals stay INSIDE each sentence (up to
+    max_chunk_len) so VITS synthesizes a continuous melodic arc natively.
     """
     t = text.replace("\r\n", "\n").replace("\r", "\n")
     if normalize_spanish:
@@ -315,17 +381,36 @@ def split_spanish_segments(
             for s in re.split(r"(?<=[.!?])\s+", para_unquoted)
             if s.strip()
         ]
-        for s_idx, sent in enumerate(raw_sentences):
-            is_last_sent = s_idx == len(raw_sentences) - 1
+        # Merge very short adjacent sentences (<30 chars) only if they stay <= max_chunk_len
+        # and the first does not end with ? or ! (preserves distinct question/exclaim contours)
+        grouped: List[str] = []
+        for s in raw_sentences:
+            if (
+                grouped
+                and len(grouped[-1]) < 28
+                and not grouped[-1].endswith(("?", "!", ":"))
+                and len(grouped[-1]) + 1 + len(s) <= max_chunk_len
+            ):
+                grouped[-1] = f"{grouped[-1]} {s}"
+            else:
+                grouped.append(s)
+
+        for s_idx, sent in enumerate(grouped):
+            is_last_sent = s_idx == len(grouped) - 1
             sent_restored = sent.replace("\u2060", ".")
             prepared = _prepare_sentence_for_vits(sent_restored)
             if not prepared:
                 continue
-            if is_last_sent:
-                pause = "none" if is_last_para else "paragraph"
-            else:
-                pause = "sentence"
-            segments.append(SpeechSegment(prepared, pause))
+            sub_chunks = _chunk_long_sentence(prepared, max_len=max_chunk_len)
+            for c_idx, chunk in enumerate(sub_chunks):
+                is_last_chunk = c_idx == len(sub_chunks) - 1
+                if not is_last_chunk:
+                    pause = "sentence"
+                elif is_last_sent:
+                    pause = "none" if is_last_para else "paragraph"
+                else:
+                    pause = "sentence"
+                segments.append(SpeechSegment(chunk, pause))
 
     return segments
 
